@@ -59,6 +59,7 @@ NUMERIC_TYPES = frozenset({'integer', 'short', 'byte', 'double', 'float', 'half_
 # value survives, while a '|' can never be part of a value.
 _LIST_SEPARATOR = re.compile(r'\||%7[cC]')
 _OPERATOR = re.compile(r'(&|\||%7[cC])')
+_ASCII_LETTER = re.compile(r'[A-Za-z]')       # case_insensitive folds ASCII letters only
 _PLAIN_INTEGER = re.compile(r'[+-]?\d+')
 _BARE_DIGITS = re.compile(r'\d+')
 _ISO_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
@@ -372,6 +373,24 @@ def _clause(name: str, value: str, spec: Optional[FieldSpec]) -> dict:
         return _exact_timestamp_clause(name, spec, value)
     if spec.kind == 'boolean':
         return {'term': {spec.query_field: _parse_boolean(value, name)}}
+    return _string_clause(name, value, spec)
+
+
+def _string_clause(name: str, value: str, spec: FieldSpec) -> dict:
+    """
+    A match of a string.  A keyword field (a keyword-typed attribute, or the .keyword subfield of a text attribute) is
+    matched whole and without regard to the case of the value, so status=qa finds the documents whose status is QA.
+    The option case_insensitive is only supported for string fields, so it is used only where the field queried is a
+    keyword field, and only when the value has an ASCII letter, because the option makes a query that is dearer than the
+    lookup of one term.  A text field with no keyword subfield is analyzed, which ignores case already, and any other
+    type of field is queried as it was before.
+    """
+    if spec.kind == 'keyword' or (spec.kind == 'text' and spec.query_field != name):
+        if _ASCII_LETTER.search(value) is None:
+            # nothing in the value has a case, so a plain lookup of the exact term finds the same documents, and is cheaper
+            # than the automaton that a case insensitive term query makes
+            return {'term': {spec.query_field: value}}
+        return {'term': {spec.query_field: {'value': value, 'case_insensitive': True}}}
     return {'match_phrase': {spec.query_field: value}}
 
 
