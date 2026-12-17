@@ -10,7 +10,7 @@ import json
 import pandas as pd
 import requests
 from redis import Redis, ConnectionError, RedisError
-from flask import Response, request, make_response, jsonify
+from flask import Response, request, make_response, jsonify, abort
 
 # HuBMAP commons
 from hubmap_commons.hm_auth import AuthHelper
@@ -18,6 +18,9 @@ from urllib3.exceptions import InsecureRequestWarning
 
 # Local modules
 from opensearch_helper_functions import *
+from param_search_query import (FieldTypeCache, ParamSearchError, ParamSearchUnprocessableContent,
+                                build_param_search_query, parse_param_search_query,
+                                raise_if_hit_cap_reached)
 
 # Suppress InsecureRequestWarning warning when requesting status on https with ssl cert verify disabled
 requests.packages.urllib3.disable_warnings(category=InsecureRequestWarning)
@@ -38,6 +41,9 @@ class SearchAPI:
 
         self.translator_module = translator_module
         self.progress_interface = progress_interface
+
+        # Field types of the indices searched by param_search_index(), cached per OpenSearch index.
+        self.param_search_field_types = FieldTypeCache()
 
         self.S3_settings_dict = {   'large_response_threshold': self.LARGE_RESPONSE_THRESHOLD
                                     ,'aws_access_key_id': self.AWS_ACCESS_KEY_ID
@@ -93,6 +99,10 @@ class SearchAPI:
         @self.app.errorhandler(403)
         def __http_forbidden(e):
             return self.http_forbidden(e)
+
+        @self.app.errorhandler(422)
+        def __http_unprocessable_content(e):
+            return self.http_unprocessable_content(e)
 
         @self.app.errorhandler(500)
         def __http_internal_server_error(e):
@@ -256,6 +266,10 @@ class SearchAPI:
     # Error handler for 403 Forbidden with custom error message
     def http_forbidden(self, e):
         return jsonify(error=str(e)), 403
+
+    # Error handler for 422 Unprocessable Content with custom error message
+    def http_unprocessable_content(self, e):
+        return jsonify(error=str(e)), 422
 
     # Error handler for 500 Internal Server Error with custom error message
     def http_internal_server_error(self, e):
@@ -447,30 +461,22 @@ class SearchAPI:
         else:
             return f"Scroll delete response  is {response.status_code}, {response.reason}.", response.status_code
 
-    # Use the path and parameters of the request to form a dictionary which can become an OpenSearch QDSL
-    # query when passed to jsonify().  This method supports searches in which the entity type is specified
-    # in the URL (e.g. /sample) and searches
-    #
-    # For initial implementation, only support exact match which "ands" each parameter in a "must" List.
-    # More complex queries should continue to be done submitting a JSON payload with
-    # a QDSL query to the search endpoint.
-    def _form_query_from_parameters(self, entity_type, query_from=0, query_size=500):
+    # Form an OpenSearch QDSL query from the entity type of the URL path and the AND or OR list
+    # of searches in the query string.  The entity type always scopes the search.  See
+    # param_search_query.py for the supported syntax.  More complex queries should continue to be
+    # done by submitting a JSON payload with a QDSL query to the search endpoint.
+    def _form_query_from_parameters(self, entity_type, parsed_search, field_types, query_size):
+        return build_param_search_query(entity_type, parsed_search, field_types, query_size)
 
-        json_dict_exact_match_entity_attrib = {}
-        json_dict_exact_match_entity_attrib['from'] = query_from
-        json_dict_exact_match_entity_attrib['size'] = query_size
-        json_dict_exact_match_entity_attrib['query'] = {}
-        json_dict_exact_match_entity_attrib['query']['bool'] = {}
-        json_dict_exact_match_entity_attrib['query']['bool']['must'] = []
-        if entity_type:
-            json_dict_exact_match_entity_attrib['query']['bool']['must'].append(
-                {'match_phrase': {'entity_type': entity_type}}
-            )
-        for search_param_keyword in request.args.keys():
-            json_dict_exact_match_entity_attrib['query']['bool']['must'].append(
-                {'match_phrase': {f"{search_param_keyword}.keyword": request.args[search_param_keyword]}}
-            )
-        return json_dict_exact_match_entity_attrib
+    # Field types come from the index mapping, cached per real OpenSearch index.
+    def _get_param_search_field_types(self, target_index, oss_base_url, attribute_names):
+        def load_mapping():
+            response = requests.get(url=f"{oss_base_url}/{target_index}/_mapping")
+            if response.status_code != 200:
+                raise Exception(f"Retrieving mappings for {target_index} caused"
+                                f" {response.status_code}, {response.text}.")
+            return response.json()
+        return self.param_search_field_types.get(target_index, load_mapping, attribute_names)
 
     def param_search_index(self, plural_entity_type):
         logger.log( logging.DEBUG-1
@@ -500,7 +506,11 @@ class SearchAPI:
                 logger.debug(msg)
                 bad_request_error(f"{msg} Recognized entity types are {recognized_entities_list}.")
 
-            json_query_dict = self._form_query_from_parameters(entity_type=entity_type)
+            # Report syntax problems before making any call to OpenSearch.
+            try:
+                parsed_search = parse_param_search_query(request.query_string)
+            except ParamSearchError as pse:
+                bad_request_error(str(pse))
 
             # Determine the target Opensearch index to be searched based upon the user's
             # permissions and the composite_index determined from the request parameters.
@@ -509,13 +519,23 @@ class SearchAPI:
             # get URL for the Opensearch index to be queried
             oss_base_url = self.INDICES['indices'][composite_index]['elasticsearch']['url'].strip('/')
 
+            try:
+                field_types = self._get_param_search_field_types(target_index, oss_base_url,
+                                                                 [name for name, _ in parsed_search.terms])
+                json_query_dict = self._form_query_from_parameters(entity_type=entity_type
+                                                                   , parsed_search=parsed_search
+                                                                   , field_types=field_types
+                                                                   , query_size=self.PARAM_SEARCH_MAX_ES_DOC_HITS)
+            except ParamSearchError as pse:
+                bad_request_error(str(pse))
+
             logger.log(logging.DEBUG-1
                        ,f"Parameterized query of OpenSearch using composite_index={composite_index}"
                         f" target_index={target_index}, entity_type={entity_type}, oss_base_url={oss_base_url}")
 
             generate_manifest = False
             if bool(request.args):
-                produce_manifest = request.args.get('produce-clt-manifest')
+                produce_manifest = parsed_search.commands.get('produce-clt-manifest')
                 json_query_dict['query']['bool']['must'] = [item for item in json_query_dict['query']['bool']['must'] if not ('match_phrase' in item and 'produce-clt-manifest.keyword' in item['match_phrase'])]
 
                 if produce_manifest and produce_manifest.lower() == "true":
@@ -531,6 +551,11 @@ class SearchAPI:
                                                 , es_url=oss_base_url
                                                 , query=json_query_dict
                                                 , request_params={'filter_path':'hits.hits._source'})
+
+            # A search which filled the cap may have matched more than it returned, so refuse it
+            # rather than return an arbitrary subset of the matches.
+            if opensearch_response.status_code == 200:
+                raise_if_hit_cap_reached(opensearch_response.json(), json_query_dict['size'])
 
             manifest_list = []
             if generate_manifest is True:
@@ -588,8 +613,8 @@ class SearchAPI:
                         return Response(response=s3_url
                                         , status=303)  # See Other
                 except Exception as s3exception:
-                    logger.error(f"Error using anS3Worker to handle len(json.dumps(sample_prov_list).encode('utf-8'))="
-                                 f"{len(json.dumps(sample_prov_list).encode('utf-8'))}.")
+                    logger.error(f"Error using anS3Worker to handle len(json.dumps(resp_json).encode('utf-8'))="
+                                 f"{len(json.dumps(resp_json).encode('utf-8'))}.")
                     logger.error(s3exception, exc_info=True)
                     return Response(response=f"Unexpected error storing large results in S3. See logs."
                                     , status=500)
@@ -604,6 +629,10 @@ class SearchAPI:
                              f" and len(json)={len(opensearch_response.json())}.")
                 raise Exception(f"OpenSearch query return a status code of '{opensearch_response.status_code}'."
                                 f" See logs.")
+        except ParamSearchUnprocessableContent:
+            logger.info(f"param_search_index() reached the cap of {self.PARAM_SEARCH_MAX_ES_DOC_HITS} matches"
+                        f" for query_string={request.query_string.decode('utf-8', errors='replace')}")
+            abort(422, f"Parameterized searching is capped at {self.PARAM_SEARCH_MAX_ES_DOC_HITS} matches. Narrow your search.")
         except Exception as e:
             logger.exception(f"param_search_index() caused {str(e)}.")
             raise e
